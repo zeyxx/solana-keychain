@@ -3,6 +3,9 @@ import { getBase64Decoder, getBase64Encoder, getUtf8Encoder } from '@solana/code
 import {
     createSignatureDictionary,
     extractSignatureFromWireTransaction,
+    fetchWithTimeout,
+    generateCorrelationId,
+    type RetryConfig,
     SignerErrorCode,
     SolanaSigner,
     throwSignerError,
@@ -39,12 +42,22 @@ export interface PrivySignerConfig {
     appSecret: string;
     /** Optional delay in ms between concurrent signing requests to avoid rate limits (default: 0) */
     requestDelayMs?: number;
+    /** Request timeout in milliseconds (default: 10000) */
+    timeoutMs?: number;
+    /** Retry configuration for failed requests */
+    retry?: Partial<RetryConfig>;
     /** Privy wallet ID */
     walletId: string;
 }
 
 /**
  * Privy-based signer using Privy's wallet API
+ *
+ * Features:
+ * - Automatic timeout (default 10s)
+ * - Exponential backoff retry on failures
+ * - Request correlation IDs for tracing
+ * - Rate limiting with configurable delays
  *
  * Note: Must initialize with create() to fetch the public key
  */
@@ -55,6 +68,8 @@ export class PrivySigner<TAddress extends string = string> implements SolanaSign
     private readonly walletId: string;
     private readonly apiBaseUrl: string;
     private readonly requestDelayMs: number;
+    private readonly timeoutMs: number;
+    private readonly retryConfig: Partial<RetryConfig>;
     private initialized: boolean = false;
 
     private constructor(config: PrivySignerConfig) {
@@ -68,6 +83,8 @@ export class PrivySigner<TAddress extends string = string> implements SolanaSign
         this.walletId = config.walletId;
         this.apiBaseUrl = config.apiBaseUrl || 'https://api.privy.io/v1';
         this.requestDelayMs = config.requestDelayMs ?? 0;
+        this.timeoutMs = config.timeoutMs ?? 10_000;
+        this.retryConfig = config.retry ?? {};
         this.validateRequestDelayMs(this.requestDelayMs);
     }
 
@@ -119,27 +136,30 @@ export class PrivySigner<TAddress extends string = string> implements SolanaSign
     }
 
     /**
+     * Get common headers for Privy API requests
+     */
+    private getHeaders(correlationId: string): Record<string, string> {
+        return {
+            Authorization: this.getAuthHeader(),
+            'privy-app-id': this.appId,
+            'x-correlation-id': correlationId,
+        };
+    }
+
+    /**
      * Fetch the public key from Privy API
      */
-    private async fetchPublicKey(): Promise<Address<TAddress>> {
+    private async fetchPublicKey(correlationId?: string): Promise<Address<TAddress>> {
         const url = `${this.apiBaseUrl}/wallets/${this.walletId}`;
+        const reqCorrelationId = correlationId ?? generateCorrelationId();
 
-        let response: Response;
-        try {
-            response = await fetch(url, {
-                headers: {
-                    Authorization: this.getAuthHeader(),
-                    'privy-app-id': this.appId,
-                },
-                method: 'GET',
-            });
-        } catch (error) {
-            throwSignerError(SignerErrorCode.HTTP_ERROR, {
-                cause: error,
-                message: 'Privy network request failed',
-                url,
-            });
-        }
+        const response = await fetchWithTimeout(url, {
+            headers: this.getHeaders(reqCorrelationId),
+            method: 'GET',
+            timeoutMs: this.timeoutMs,
+            retry: this.retryConfig,
+            correlationId: reqCorrelationId,
+        });
 
         if (!response.ok) {
             const errorText = await response.text().catch(() => 'Failed to read error response');
@@ -147,6 +167,7 @@ export class PrivySigner<TAddress extends string = string> implements SolanaSign
                 message: `Privy API error: ${response.status}`,
                 response: errorText,
                 status: response.status,
+                correlationId: reqCorrelationId,
             });
         }
 
@@ -157,12 +178,14 @@ export class PrivySigner<TAddress extends string = string> implements SolanaSign
             throwSignerError(SignerErrorCode.PARSING_ERROR, {
                 cause: error,
                 message: 'Failed to parse Privy response',
+                correlationId: reqCorrelationId,
             });
         }
 
         if (!walletInfo.address) {
             throwSignerError(SignerErrorCode.REMOTE_API_ERROR, {
                 message: 'Missing address in Privy wallet response',
+                correlationId: reqCorrelationId,
             });
         }
 
@@ -184,12 +207,15 @@ export class PrivySigner<TAddress extends string = string> implements SolanaSign
     /**
      * Sign a base64 encoded wire transaction using Privy API
      * @param base64WireTransaction - The base64 encoded wire transaction to sign
+     * @param correlationId - Optional correlation ID for tracing
      * @returns The signed base64 encoded wire transaction
      */
     private async signTransaction(
         base64WireTransaction: Base64EncodedWireTransaction,
+        correlationId?: string,
     ): Promise<Base64EncodedWireTransaction> {
         const url = `${this.apiBaseUrl}/wallets/${this.walletId}/rpc`;
+        const reqCorrelationId = correlationId ?? generateCorrelationId();
 
         const request: SignTransactionRequest = {
             method: 'signTransaction',
@@ -199,24 +225,17 @@ export class PrivySigner<TAddress extends string = string> implements SolanaSign
             },
         };
 
-        let response: Response;
-        try {
-            response = await fetch(url, {
-                body: JSON.stringify(request),
-                headers: {
-                    Authorization: this.getAuthHeader(),
-                    'Content-Type': 'application/json',
-                    'privy-app-id': this.appId,
-                },
-                method: 'POST',
-            });
-        } catch (error) {
-            throwSignerError(SignerErrorCode.HTTP_ERROR, {
-                cause: error,
-                message: 'Privy network request failed',
-                url,
-            });
-        }
+        const response = await fetchWithTimeout(url, {
+            body: JSON.stringify(request),
+            headers: {
+                ...this.getHeaders(reqCorrelationId),
+                'Content-Type': 'application/json',
+            },
+            method: 'POST',
+            timeoutMs: this.timeoutMs,
+            retry: this.retryConfig,
+            correlationId: reqCorrelationId,
+        });
 
         if (!response.ok) {
             const errorText = await response.text().catch(() => 'Failed to read error response');
@@ -224,6 +243,7 @@ export class PrivySigner<TAddress extends string = string> implements SolanaSign
                 message: `Privy API signing error: ${response.status}`,
                 response: errorText,
                 status: response.status,
+                correlationId: reqCorrelationId,
             });
         }
 
@@ -234,12 +254,14 @@ export class PrivySigner<TAddress extends string = string> implements SolanaSign
             throwSignerError(SignerErrorCode.PARSING_ERROR, {
                 cause: error,
                 message: 'Failed to parse Privy signing response',
+                correlationId: reqCorrelationId,
             });
         }
 
         if (!signResponse.data?.signed_transaction) {
             throwSignerError(SignerErrorCode.REMOTE_API_ERROR, {
                 message: 'Missing signed_transaction in Privy response',
+                correlationId: reqCorrelationId,
             });
         }
 
@@ -249,10 +271,15 @@ export class PrivySigner<TAddress extends string = string> implements SolanaSign
     /**
      * Sign a base64 encoded message using Privy API
      * @param base64EncodedMessage - The base64 encoded message to sign
+     * @param correlationId - Optional correlation ID for tracing
      * @returns The signature bytes
      */
-    private async signMessage(base64EncodedMessage: TransactionMessageBytesBase64): Promise<SignatureBytes> {
+    private async signMessage(
+        base64EncodedMessage: TransactionMessageBytesBase64,
+        correlationId?: string,
+    ): Promise<SignatureBytes> {
         const url = `${this.apiBaseUrl}/wallets/${this.walletId}/rpc`;
+        const reqCorrelationId = correlationId ?? generateCorrelationId();
 
         const request: SignMessageRequest = {
             method: 'signMessage',
@@ -262,24 +289,17 @@ export class PrivySigner<TAddress extends string = string> implements SolanaSign
             },
         };
 
-        let response: Response;
-        try {
-            response = await fetch(url, {
-                body: JSON.stringify(request),
-                headers: {
-                    Authorization: this.getAuthHeader(),
-                    'Content-Type': 'application/json',
-                    'privy-app-id': this.appId,
-                },
-                method: 'POST',
-            });
-        } catch (error) {
-            throwSignerError(SignerErrorCode.HTTP_ERROR, {
-                cause: error,
-                message: 'Privy network request failed',
-                url,
-            });
-        }
+        const response = await fetchWithTimeout(url, {
+            body: JSON.stringify(request),
+            headers: {
+                ...this.getHeaders(reqCorrelationId),
+                'Content-Type': 'application/json',
+            },
+            method: 'POST',
+            timeoutMs: this.timeoutMs,
+            retry: this.retryConfig,
+            correlationId: reqCorrelationId,
+        });
 
         if (!response.ok) {
             const errorText = await response.text().catch(() => 'Failed to read error response');
@@ -287,6 +307,7 @@ export class PrivySigner<TAddress extends string = string> implements SolanaSign
                 message: `Privy API signing error: ${response.status}`,
                 response: errorText,
                 status: response.status,
+                correlationId: reqCorrelationId,
             });
         }
 
@@ -297,12 +318,14 @@ export class PrivySigner<TAddress extends string = string> implements SolanaSign
             throwSignerError(SignerErrorCode.PARSING_ERROR, {
                 cause: error,
                 message: 'Failed to parse Privy signing response',
+                correlationId: reqCorrelationId,
             });
         }
 
         if (!signResponse.data?.signature) {
             throwSignerError(SignerErrorCode.REMOTE_API_ERROR, {
                 message: 'Missing signature in Privy response',
+                correlationId: reqCorrelationId,
             });
         }
 
@@ -315,13 +338,17 @@ export class PrivySigner<TAddress extends string = string> implements SolanaSign
      * @returns The signature dictionaries
      */
     async signMessages(messages: readonly SignableMessage[]): Promise<readonly SignatureDictionary[]> {
+        // Generate a batch correlation ID for all messages
+        const batchCorrelationId = generateCorrelationId();
+
         return await Promise.all(
             messages.map(async (message, index) => {
                 await this.delay(index);
+                const correlationId = `${batchCorrelationId}_msg_${index}`;
                 const base64EncodedMessage = getBase64Decoder().decode(
                     message.content,
                 ) as TransactionMessageBytesBase64;
-                const signatureBytes = await this.signMessage(base64EncodedMessage);
+                const signatureBytes = await this.signMessage(base64EncodedMessage, correlationId);
                 return createSignatureDictionary({
                     signature: signatureBytes,
                     signerAddress: this.address,
@@ -338,11 +365,15 @@ export class PrivySigner<TAddress extends string = string> implements SolanaSign
     async signTransactions(
         transactions: readonly (Transaction & TransactionWithinSizeLimit & TransactionWithLifetime)[],
     ): Promise<readonly SignatureDictionary[]> {
+        // Generate a batch correlation ID for all transactions
+        const batchCorrelationId = generateCorrelationId();
+
         return await Promise.all(
             transactions.map(async (transaction, index) => {
                 await this.delay(index);
+                const correlationId = `${batchCorrelationId}_tx_${index}`;
                 const wireTransaction = getBase64EncodedWireTransaction(transaction);
-                const signedTx = await this.signTransaction(wireTransaction);
+                const signedTx = await this.signTransaction(wireTransaction, correlationId);
                 return extractSignatureFromWireTransaction({
                     base64WireTransaction: signedTx,
                     signerAddress: this.address,

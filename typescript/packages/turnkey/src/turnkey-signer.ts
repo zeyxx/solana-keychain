@@ -1,6 +1,14 @@
 import { Address, assertIsAddress } from '@solana/addresses';
 import { getBase16Decoder, getBase16Encoder, getBase64Encoder } from '@solana/codecs-strings';
-import { createSignatureDictionary, SignerErrorCode, SolanaSigner, throwSignerError } from '@solana/keychain-core';
+import {
+    createSignatureDictionary,
+    fetchWithTimeout,
+    generateCorrelationId,
+    type RetryConfig,
+    SignerErrorCode,
+    SolanaSigner,
+    throwSignerError,
+} from '@solana/keychain-core';
 import { SignatureBytes } from '@solana/keys';
 import { SignableMessage, SignatureDictionary } from '@solana/signers';
 import {
@@ -31,12 +39,22 @@ export interface TurnkeySignerConfig {
     publicKey: string;
     /** Optional delay in ms between concurrent signing requests to avoid rate limits (default: 0) */
     requestDelayMs?: number;
+    /** Request timeout in milliseconds (default: 10000) */
+    timeoutMs?: number;
+    /** Retry configuration for failed requests */
+    retry?: Partial<RetryConfig>;
 }
 
 /**
  * Turnkey-based signer using Turnkey's API
  *
  * Uses P256 ECDSA for API authentication (X-Stamp header) and Ed25519 for Solana signing
+ *
+ * Features:
+ * - Automatic timeout (default 10s)
+ * - Exponential backoff retry on failures
+ * - Request correlation IDs for tracing
+ * - Rate limiting with configurable delays
  */
 export class TurnkeySigner<TAddress extends string = string> implements SolanaSigner<TAddress> {
     readonly address: Address<TAddress>;
@@ -45,6 +63,8 @@ export class TurnkeySigner<TAddress extends string = string> implements SolanaSi
     private readonly privateKeyId: string;
     private readonly stamper: ApiKeyStamper;
     private readonly requestDelayMs: number;
+    private readonly timeoutMs: number;
+    private readonly retryConfig: Partial<RetryConfig>;
 
     constructor(config: TurnkeySignerConfig) {
         if (!config.apiPublicKey || !config.apiPrivateKey || !config.organizationId || !config.privateKeyId) {
@@ -78,6 +98,8 @@ export class TurnkeySigner<TAddress extends string = string> implements SolanaSi
             apiPublicKey: config.apiPublicKey,
         });
         this.requestDelayMs = config.requestDelayMs || 0;
+        this.timeoutMs = config.timeoutMs ?? 10_000;
+        this.retryConfig = config.retry ?? {};
         this.validateRequestDelayMs(this.requestDelayMs);
     }
 
@@ -132,11 +154,13 @@ export class TurnkeySigner<TAddress extends string = string> implements SolanaSi
      * Sign a hex-encoded payload using Turnkey API
      * (sign_raw_payload - https://docs.turnkey.com/api-reference/activities/sign-raw-payload)
      *
-     * @param hexPayload
+     * @param hexPayload - The hex-encoded payload to sign
+     * @param correlationId - Optional correlation ID for tracing
      * @returns Promise of SignatureBytes
      */
-    private async sign(hexPayload: string): Promise<SignatureBytes> {
+    private async sign(hexPayload: string, correlationId?: string): Promise<SignatureBytes> {
         const timestampMs = Date.now().toString();
+        const reqCorrelationId = correlationId ?? generateCorrelationId();
 
         const request: SignRequest = {
             organizationId: this.organizationId,
@@ -155,23 +179,17 @@ export class TurnkeySigner<TAddress extends string = string> implements SolanaSi
 
         const url = `${this.apiBaseUrl}/public/v1/submit/sign_raw_payload`;
 
-        let response: Response;
-        try {
-            response = await fetch(url, {
-                body,
-                headers: {
-                    'Content-Type': 'application/json',
-                    [stamp.stampHeaderName]: stamp.stampHeaderValue,
-                },
-                method: 'POST',
-            });
-        } catch (error) {
-            throwSignerError(SignerErrorCode.HTTP_ERROR, {
-                cause: error,
-                message: 'Turnkey network request failed',
-                url,
-            });
-        }
+        const response = await fetchWithTimeout(url, {
+            body,
+            headers: {
+                'Content-Type': 'application/json',
+                [stamp.stampHeaderName]: stamp.stampHeaderValue,
+            },
+            method: 'POST',
+            timeoutMs: this.timeoutMs,
+            retry: this.retryConfig,
+            correlationId: reqCorrelationId,
+        });
 
         if (!response.ok) {
             const errorText = await response.text().catch(() => 'Failed to read error response');
@@ -179,6 +197,7 @@ export class TurnkeySigner<TAddress extends string = string> implements SolanaSi
                 message: `Turnkey API error: ${response.status}`,
                 response: errorText,
                 status: response.status,
+                correlationId: reqCorrelationId,
             });
         }
 
@@ -189,6 +208,7 @@ export class TurnkeySigner<TAddress extends string = string> implements SolanaSi
             throwSignerError(SignerErrorCode.PARSING_ERROR, {
                 cause: error,
                 message: 'Failed to parse Turnkey response',
+                correlationId: reqCorrelationId,
             });
         }
 
@@ -196,6 +216,7 @@ export class TurnkeySigner<TAddress extends string = string> implements SolanaSi
         if (!signResult || !signResult.r || !signResult.s) {
             throwSignerError(SignerErrorCode.REMOTE_API_ERROR, {
                 message: 'Missing signature components in Turnkey response',
+                correlationId: reqCorrelationId,
             });
         }
 
@@ -213,15 +234,21 @@ export class TurnkeySigner<TAddress extends string = string> implements SolanaSi
 
     /**
      * Sign multiple messages using Turnkey API
+     * @param messages - The messages to sign
+     * @returns The signature dictionaries
      */
     async signMessages(messages: readonly SignableMessage[]): Promise<readonly SignatureDictionary[]> {
+        // Generate a batch correlation ID for all messages
+        const batchCorrelationId = generateCorrelationId();
+
         return await Promise.all(
             messages.map(async (message, index) => {
                 await this.delay(index);
+                const correlationId = `${batchCorrelationId}_msg_${index}`;
                 // Convert message bytes to hex for Turnkey
                 const bytesToHex = getBase16Decoder().decode;
                 const hexMessage = bytesToHex(message.content);
-                const signatureBytes = await this.sign(hexMessage);
+                const signatureBytes = await this.sign(hexMessage, correlationId);
                 return createSignatureDictionary({
                     signature: signatureBytes,
                     signerAddress: this.address,
@@ -234,11 +261,13 @@ export class TurnkeySigner<TAddress extends string = string> implements SolanaSi
      * Sign a transaction using Turnkey's sign_transaction endpoint
      * (sign_transaction - https://docs.turnkey.com/api-reference/activities/sign-transaction)
      *
-     * @param hexTransaction
+     * @param hexTransaction - The hex-encoded transaction to sign
+     * @param correlationId - Optional correlation ID for tracing
      * @returns Promise of string (signed transaction hex)
      */
-    private async signTransaction(hexTransaction: string): Promise<string> {
+    private async signTransaction(hexTransaction: string, correlationId?: string): Promise<string> {
         const timestampMs = Date.now().toString();
+        const reqCorrelationId = correlationId ?? generateCorrelationId();
 
         const request: SignTransactionRequest = {
             organizationId: this.organizationId,
@@ -256,23 +285,17 @@ export class TurnkeySigner<TAddress extends string = string> implements SolanaSi
 
         const url = `${this.apiBaseUrl}/public/v1/submit/sign_transaction`;
 
-        let response: Response;
-        try {
-            response = await fetch(url, {
-                body,
-                headers: {
-                    'Content-Type': 'application/json',
-                    [stamp.stampHeaderName]: stamp.stampHeaderValue,
-                },
-                method: 'POST',
-            });
-        } catch (error) {
-            throwSignerError(SignerErrorCode.HTTP_ERROR, {
-                cause: error,
-                message: 'Turnkey network request failed',
-                url,
-            });
-        }
+        const response = await fetchWithTimeout(url, {
+            body,
+            headers: {
+                'Content-Type': 'application/json',
+                [stamp.stampHeaderName]: stamp.stampHeaderValue,
+            },
+            method: 'POST',
+            timeoutMs: this.timeoutMs,
+            retry: this.retryConfig,
+            correlationId: reqCorrelationId,
+        });
 
         if (!response.ok) {
             const errorText = await response.text().catch(() => 'Failed to read error response');
@@ -280,6 +303,7 @@ export class TurnkeySigner<TAddress extends string = string> implements SolanaSi
                 message: `Turnkey API error: ${response.status}`,
                 response: errorText,
                 status: response.status,
+                correlationId: reqCorrelationId,
             });
         }
 
@@ -290,6 +314,7 @@ export class TurnkeySigner<TAddress extends string = string> implements SolanaSi
             throwSignerError(SignerErrorCode.PARSING_ERROR, {
                 cause: error,
                 message: 'Failed to parse Turnkey response',
+                correlationId: reqCorrelationId,
             });
         }
 
@@ -297,6 +322,7 @@ export class TurnkeySigner<TAddress extends string = string> implements SolanaSi
         if (!signedTransaction) {
             throwSignerError(SignerErrorCode.REMOTE_API_ERROR, {
                 message: 'Missing signedTransaction in Turnkey response',
+                correlationId: reqCorrelationId,
             });
         }
 
@@ -306,15 +332,19 @@ export class TurnkeySigner<TAddress extends string = string> implements SolanaSi
     /**
      * Sign multiple transactions using Turnkey API
      *
-     * @param transactions
+     * @param transactions - The transactions to sign
      * @returns Promise of readonly SignatureDictionary[]
      */
     async signTransactions(
         transactions: readonly (Transaction & TransactionWithinSizeLimit & TransactionWithLifetime)[],
     ): Promise<readonly SignatureDictionary[]> {
+        // Generate a batch correlation ID for all transactions
+        const batchCorrelationId = generateCorrelationId();
+
         return await Promise.all(
             transactions.map(async (transaction, index) => {
                 await this.delay(index);
+                const correlationId = `${batchCorrelationId}_tx_${index}`;
                 const wireTransaction = getBase64EncodedWireTransaction(transaction);
 
                 // Convert base64 wire transaction to bytes, then to hex for Turnkey
@@ -324,7 +354,7 @@ export class TurnkeySigner<TAddress extends string = string> implements SolanaSi
                 const hexTx = bytesToHex(txBytes as Uint8Array);
 
                 // Use Turnkey's sign_transaction endpoint which returns the full signed transaction
-                const signedTransactionHex = await this.signTransaction(hexTx);
+                const signedTransactionHex = await this.signTransaction(hexTx, correlationId);
 
                 // Convert signed transaction hex back to bytes
                 const hexToBytes = getBase16Encoder().encode;
@@ -358,13 +388,16 @@ export class TurnkeySigner<TAddress extends string = string> implements SolanaSi
             const stamp = this.stamper.stamp(body);
             const url = `${this.apiBaseUrl}/public/v1/query/whoami`;
 
-            const response = await fetch(url, {
+            const response = await fetchWithTimeout(url, {
                 body,
                 headers: {
                     'Content-Type': 'application/json',
                     [stamp.stampHeaderName]: stamp.stampHeaderValue,
                 },
                 method: 'POST',
+                timeoutMs: this.timeoutMs,
+                // Don't retry for health checks - fail fast
+                retry: { maxRetries: 0 },
             });
             if (!response.ok) {
                 return false;

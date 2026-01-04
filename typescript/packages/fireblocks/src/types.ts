@@ -1,3 +1,5 @@
+import type { RetryConfig } from '@solana/keychain-core';
+
 /**
  * Configuration for creating a FireblocksSigner
  */
@@ -22,6 +24,12 @@ export interface FireblocksSignerConfig {
 
     /** Optional delay in ms between concurrent signing requests to avoid rate limits (default: 0) */
     requestDelayMs?: number;
+
+    /** Request timeout in milliseconds (default: 10000) */
+    timeoutMs?: number;
+
+    /** Retry configuration for failed requests */
+    retry?: Partial<RetryConfig>;
 
     /**
      * Use PROGRAM_CALL operation for signing transactions (default: false)
